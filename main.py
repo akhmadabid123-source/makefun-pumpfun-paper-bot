@@ -17,10 +17,14 @@ Entry, decided within MAX_AGE slots of the CreateEvent:
   price run-up from creation at most MAX_RUNUP. First buy is small:
   min(FIRST_BUY, the 1%-of-reserve cap).
 
-Pyramid only into strength: while the price is at or above the last
-buy's price and the reserve is still growing, add up to MAX_COST per
-coin. Never average down. At most five positions, total exposure
-capped at MAX_EXPOSURE of the 10 SOL paper capital.
+Turnover is the killer (curve fees plus tx fees on every fill), so
+there are no adds and no averaging down, and at most MAX_MAIN_ENTRIES
+sniper entries over the whole run: a small lottery sleeve on the
+skewed early distribution, sized by the reserve cap so stronger
+launches get more. Buy slippage is tight (300 bps): a fill whose
+price already ran during the 2-slot latency is refused rather than
+chased. Total exposure is capped at MAX_EXPOSURE of the 10 SOL
+paper capital.
 
 Exits: hard stop at STOP of cost; half sold at TP2 x cost; trailing
 stop TRAIL under the best value once up TRAIL_ARM; creator sells
@@ -29,10 +33,11 @@ while held -> out at once; time stop MAX_HOLD slots; stale curve
 getting out matters more than the last percent. A curve that
 completes is closed by the replay at its final reserves.
 
-Guardrail: round trips of >= 0.01 SOL on >= 20 coins. Sniper entries
-usually cover this; if covered coins lag a pace of TARGET_COINS over
-the first PACE_SECS of block time, a tiny probe is bought on a liquid
-curve and sold as soon as it lands.
+Guardrail: round trips of >= 0.01 SOL on >= 20 coins, covered as
+cheaply as possible: if covered coins lag a pace of TARGET_COINS
+over the first PACE_SECS of block time, a 0.01 SOL probe is bought
+on a liquid curve and sold as soon as it lands (probe-only grading
+on the dev window cost about 0.014 SOL all-in).
 
 Deterministic: no clock, no randomness, no environment reads; state
 is a pure function of the batch stream, iterated in insertion order.
@@ -49,7 +54,7 @@ SOL = makefun_bot.LAMPORTS_PER_SOL
 
 # Entry (first slots after creation)
 MAX_AGE = 3
-MIN_RQ = int(0.5 * SOL)
+MIN_RQ = int(2 * SOL)
 MAX_RQ = 30 * SOL
 MAX_BUYERS = 3
 MAX_DEV_BUY = int(2.5 * SOL)
@@ -57,26 +62,25 @@ MAX_RUNUP = 2.0          # price vs creation price, minus 1
 CREATE_PRICE = 30_000_000_000 / 1_073_000_000_000_000
 
 # Sizing
-FIRST_BUY = int(0.05 * SOL)
-ADD_BUY = int(0.05 * SOL)
-MAX_COST = int(0.30 * SOL)
+FIRST_BUY = int(0.15 * SOL)
+MAX_MAIN_ENTRIES = 12    # sniper entries over the whole run
 MAX_EXPOSURE = 2 * SOL
 MIN_BUY = int(0.005 * SOL)
-BUY_SLIP_BPS = 10_000
+BUY_SLIP_BPS = 300
 SELL_SLIP_BPS = 10_000
 
 # Exits
-STOP = 0.75              # sell at <= 75% of cost
-TP2 = 2.0                # sell half at >= 2x cost
-TRAIL_ARM = 1.5
-TRAIL = 0.65             # sell at <= 65% of best value once armed
-MAX_HOLD = 1500          # slots (~10 min)
+STOP = 0.80              # sell at <= 80% of cost
+TP2 = 1.5                # sell half at >= 1.5x cost
+TRAIL_ARM = 1.3
+TRAIL = 0.70             # sell at <= 70% of best value once armed
+MAX_HOLD = 750           # slots (~5 min)
 STALE = 375              # slots without a trade
 
 # Guardrail probes
-TARGET_COINS = 30
-PACE_SECS = 5 * 3600
-PROBE = int(0.02 * SOL)
+TARGET_COINS = 25
+PACE_SECS = 4 * 3600
+PROBE = int(0.01 * SOL)
 PROBE_MIN_RQ = 20 * SOL
 ROUND_TRIP_MIN = int(0.01 * SOL)
 
@@ -111,6 +115,7 @@ coins = {}
 held = {}
 bought_coins = {}
 round_trip_coins = set()
+main_entries = 0
 first_time = None
 last_time = None
 
@@ -122,7 +127,7 @@ def price_of(curve):
 
 
 def on_batch(state, batch):
-    global first_time, last_time
+    global first_time, last_time, main_entries
     slot = batch["slot"]
     caps = state.hello["caps"]
     tx = state.tx_fee_lamports()
@@ -220,36 +225,6 @@ def on_batch(state, batch):
                            "max_slippage_bps": SELL_SLIP_BPS})
             free -= tx
 
-    # ---- Pyramid into strength only. ----
-    for mint, pos in list(state.positions.items()):
-        if len(orders) >= max_orders or mint in pending_buys \
-                or mint in pending_sells:
-            continue
-        h = held.get(mint)
-        if h is None or h.probe or h.tp_done:
-            continue
-        if pos.cost_lamports >= MAX_COST or exposure >= MAX_EXPOSURE:
-            continue
-        curve = state.curves.get(mint)
-        if curve is None or curve.complete:
-            continue
-        price = price_of(curve)
-        if price < h.last_buy_price:
-            continue
-        coin = coins.get(mint)
-        if coin is None or curve.real_quote_reserves < coin.peak_rq:
-            continue
-        amount = min(state.max_buy_lamports(mint), ADD_BUY,
-                     MAX_COST - pos.cost_lamports, MAX_EXPOSURE - exposure)
-        if amount < MIN_BUY or free < amount + tx:
-            continue
-        orders.append({"side": "buy", "mint": mint, "quote_lamports": amount,
-                       "max_slippage_bps": BUY_SLIP_BPS})
-        h.last_buy_price = price
-        coin.peak_rq = curve.real_quote_reserves
-        free -= amount + tx
-        exposure += amount
-
     # ---- Fresh launches: decide once, within MAX_AGE slots. ----
     for mint, coin in list(coins.items()):
         if len(orders) >= max_orders:
@@ -279,7 +254,7 @@ def on_batch(state, batch):
                 [o for o in orders if o["side"] == "buy"]) \
                 >= caps["max_open_positions"]:
             continue
-        if exposure >= MAX_EXPOSURE:
+        if exposure >= MAX_EXPOSURE or main_entries >= MAX_MAIN_ENTRIES:
             continue
         amount = min(state.max_buy_lamports(mint), FIRST_BUY,
                      MAX_EXPOSURE - exposure)
@@ -290,6 +265,7 @@ def on_batch(state, batch):
         h = Held(slot, False)
         h.last_buy_price = price_of(curve)
         held[mint] = h
+        main_entries += 1
         coin.peak_rq = rq
         free -= amount + tx
         exposure += amount
